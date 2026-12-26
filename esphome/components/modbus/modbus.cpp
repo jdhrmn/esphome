@@ -22,6 +22,88 @@ static constexpr uint32_t MODBUS_MIN_FRAME_DELAY_US = 1750;
 // The interframe delay is 3.5 characters, counted here in half characters
 static constexpr size_t MODBUS_FRAME_DELAY_HALF_CHARS = 7;
 
+static uint8_t modbus_lrc(const uint8_t *data, size_t length) {
+  uint8_t sum = 0;
+  for (size_t i = 0; i < length; i++)
+    sum += data[i];
+  return static_cast<uint8_t>(-sum);
+}
+
+static uint8_t hex_nibble(uint8_t byte) {
+  if (byte >= '0' && byte <= '9')
+    return byte - '0';
+  if (byte >= 'A' && byte <= 'F')
+    return byte - 'A' + 10;
+  if (byte >= 'a' && byte <= 'f')
+    return byte - 'a' + 10;
+  return 0xFF;
+}
+
+void Modbus::reset_ascii_rx_() {
+  this->ascii_rx_buffer_.clear();
+  this->ascii_high_nibble_ = 0xFF;
+  this->ascii_rx_state_ = AsciiRxState::ASCII_RX_STATE_START;
+}
+
+void Modbus::parse_ascii_byte_(uint8_t byte) {
+  if (byte == this->ascii_rx_start_) {
+    this->reset_ascii_rx_();
+    this->ascii_rx_state_ = AsciiRxState::ASCII_RX_STATE_HEX;
+    return;
+  }
+  if (this->ascii_rx_state_ == AsciiRxState::ASCII_RX_STATE_START)
+    return;
+  if (this->ascii_rx_state_ == AsciiRxState::ASCII_RX_STATE_LF) {
+    if (byte == '\n' && this->ascii_rx_buffer_.size() >= 3) {
+      auto &frame = this->ascii_rx_buffer_;
+      const uint8_t received_lrc = frame.back();
+      frame.pop_back();
+      if (modbus_lrc(frame.data(), frame.size()) == received_lrc) {
+        // The shared PDU parser uses RTU frames internally. Supply a valid CRC after checking the ASCII LRC.
+        const uint16_t crc = crc16(frame.data(), frame.size());
+        this->rx_buffer_.insert(this->rx_buffer_.end(), frame.begin(), frame.end());
+        this->rx_buffer_.push_back(crc & 0xFF);
+        this->rx_buffer_.push_back(crc >> 8);
+      } else {
+        ESP_LOGW(TAG, "Modbus ASCII LRC check failed");
+      }
+    }
+    this->reset_ascii_rx_();
+    return;
+  }
+  if (byte == '\r' && this->ascii_high_nibble_ == 0xFF) {
+    this->ascii_rx_state_ = AsciiRxState::ASCII_RX_STATE_LF;
+    return;
+  }
+  const uint8_t nibble = hex_nibble(byte);
+  if (nibble == 0xFF || this->ascii_rx_buffer_.size() >= MAX_FRAME_SIZE - 1) {
+    this->reset_ascii_rx_();
+    return;
+  }
+  if (this->ascii_high_nibble_ == 0xFF) {
+    this->ascii_high_nibble_ = nibble;
+  } else {
+    this->ascii_rx_buffer_.push_back((this->ascii_high_nibble_ << 4) | nibble);
+    this->ascii_high_nibble_ = 0xFF;
+  }
+}
+
+size_t Modbus::encode_ascii_frame_(const ModbusFrame &frame, uint8_t *output) const {
+  static constexpr char HEX_DIGITS[] = "0123456789ABCDEF";
+  const uint8_t *data = frame.data.data();
+  const size_t length = frame.size() - 2;  // address and PDU, excluding the RTU CRC
+  size_t pos = 0;
+  output[pos++] = this->ascii_tx_start_;
+  for (size_t i = 0; i <= length; i++) {
+    const uint8_t byte = i == length ? modbus_lrc(data, length) : data[i];
+    output[pos++] = HEX_DIGITS[byte >> 4];
+    output[pos++] = HEX_DIGITS[byte & 0x0F];
+  }
+  output[pos++] = '\r';
+  output[pos++] = '\n';
+  return pos;
+}
+
 // Diagnostics only: the backdated byte stamp can precede last_send_ (echo, or noise during our own
 // send), where an unsigned wrap would print ~4.29e9.
 static uint32_t us_since_send(uint32_t last_modbus_byte, uint32_t last_send) {
@@ -86,6 +168,10 @@ void ModbusClientHub::expire_waiting_() {
     // The start of the response is in the buffer: let the frame finish arriving.
     return;
   }
+  // An ASCII response is decoded only at CRLF. Let a matching partial frame finish while its
+  // inter-character timeout is still running.
+  if (!this->ascii_rx_buffer_.empty() && this->ascii_rx_buffer_[0] == cmd->frame.address())
+    return;
   // Only a genuine WAITING entry warrants the log (a cleared or interrupted shell timing out is expected).
   if (cmd->state == FrameState::WAITING) {
     ESP_LOGW(TAG, "Stop waiting for response from %" PRIu8 " %" PRIu32 "us after last send", cmd->frame.address(),
@@ -142,7 +228,8 @@ bool Modbus::tx_blocked() {
   // Blocked while any rx bytes are pending, or within tx_delay of the last byte in either direction
   // (receivers must see our previous tx as done, and more rx may be coming). A remaining delay up to
   // MODBUS_TX_MAX_DELAY_US doesn't block - send_frame_ absorbs it instead of looping on small waits.
-  return this->available() || !this->rx_buffer_.empty() || this->tx_delay_remaining() > MODBUS_TX_MAX_DELAY_US;
+  return this->available() || !this->rx_buffer_.empty() ||
+         this->ascii_rx_state_ != AsciiRxState::ASCII_RX_STATE_START || this->tx_delay_remaining() > MODBUS_TX_MAX_DELAY_US;
 }
 
 bool ModbusClientHub::tx_blocked() { return this->waiting_for_response_ || this->Modbus::tx_blocked(); }
@@ -161,6 +248,29 @@ bool ModbusClientHub::tx_buffer_empty() {
 void Modbus::receive_bytes_() {
   this->last_receive_check_ = micros();
   size_t bytes = this->available();
+
+  if (this->transmission_mode_ == ModbusTransmissionMode::TRANSMISSION_MODE_ASCII) {
+    // ASCII permits up to one second between characters by default. This timer applies only to
+    // the in-progress ASCII frame; the RTU buffer and transaction watchdog remain independent.
+    if (this->ascii_rx_state_ != AsciiRxState::ASCII_RX_STATE_START &&
+        this->last_receive_check_ - this->last_modbus_byte_ > this->ascii_rx_timeout_ms_ * US_PER_MS) {
+      ESP_LOGV(TAG, "Discarding incomplete ASCII frame after character timeout");
+      this->reset_ascii_rx_();
+    }
+    if (bytes == 0)
+      return;
+    this->last_modbus_byte_ = this->last_receive_check_;
+    uint8_t chunk[64];
+    while (bytes != 0) {
+      const size_t count = std::min(bytes, sizeof(chunk));
+      if (!this->read_array(chunk, count))
+        return;
+      for (size_t i = 0; i < count; i++)
+        this->parse_ascii_byte_(chunk[i]);
+      bytes -= count;
+    }
+    return;
+  }
 
   if (bytes) {
     size_t buffer_size = this->rx_buffer_.size();
@@ -813,15 +923,23 @@ bool Modbus::send_frame_(const ModbusFrame &frame) {
     return false;
   }
 
+  const bool ascii = this->transmission_mode_ == ModbusTransmissionMode::TRANSMISSION_MODE_ASCII;
+  uint8_t ascii_frame[2 * MAX_FRAME_SIZE + 1];
+  size_t wire_size = frame.size();
+  const uint8_t *wire_data = frame.data.data();
+  if (ascii) {
+    wire_size = this->encode_ascii_frame_(frame, ascii_frame);
+    wire_data = ascii_frame;
+  }
   if (this->flow_control_pin_ != nullptr) {
     this->flow_control_pin_->digital_write(true);
-    this->write_array(frame.data.data(), frame.size());
+    this->write_array(wire_data, wire_size);
     this->flush();
     this->flow_control_pin_->digital_write(false);
     this->last_send_tx_offset_ = 0;
   } else {
-    this->write_array(frame.data.data(), frame.size());
-    this->last_send_tx_offset_ = this->parent_->wire_time_us(frame.size()) + 1;
+    this->write_array(wire_data, wire_size);
+    this->last_send_tx_offset_ = this->parent_->wire_time_us(wire_size) + 1;
   }
 
   uint32_t now = micros();
@@ -882,6 +1000,9 @@ void ModbusClientHub::dump_config() {
                 this->send_wait_time_us_ / US_PER_MS, this->turnaround_delay_us_ / US_PER_MS, this->frame_delay_us_,
                 this->long_rx_buffer_delay_us_, this->parent_->bits_per_char(), this->rx_detect_latency_us_);
   LOG_PIN("  Flow Control Pin: ", this->flow_control_pin_);
+  ESP_LOGCONFIG(TAG, "  Transmission Mode: %s",
+                LOG_STR_ARG(this->transmission_mode_ == ModbusTransmissionMode::TRANSMISSION_MODE_ASCII ? LOG_STR("ASCII")
+                                                                                                      : LOG_STR("RTU")));
 }
 void ModbusServerHub::dump_config() {
   ESP_LOGCONFIG(TAG,
@@ -893,6 +1014,9 @@ void ModbusServerHub::dump_config() {
                 this->frame_delay_us_, this->long_rx_buffer_delay_us_, this->parent_->bits_per_char(),
                 this->rx_detect_latency_us_);
   LOG_PIN("  Flow Control Pin: ", this->flow_control_pin_);
+  ESP_LOGCONFIG(TAG, "  Transmission Mode: %s",
+                LOG_STR_ARG(this->transmission_mode_ == ModbusTransmissionMode::TRANSMISSION_MODE_ASCII ? LOG_STR("ASCII")
+                                                                                                      : LOG_STR("RTU")));
 }
 
 float Modbus::get_setup_priority() const {

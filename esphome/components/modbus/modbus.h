@@ -27,6 +27,11 @@ static constexpr uint16_t MODBUS_TX_MAX_DELAY_US = 5000;
 // (address + 5-byte PDU + 2-byte CRC).
 static constexpr uint16_t MODBUS_FRAME_INLINE_SIZE = 8;
 
+enum class ModbusTransmissionMode : uint8_t {
+  TRANSMISSION_MODE_RTU,
+  TRANSMISSION_MODE_ASCII,
+};
+
 struct ModbusFrame {
   // Small-buffer-optimized: typical frames fit inline, keeping high-frequency tx traffic off the
   // heap; only large multi-register or custom frames spill to a single heap allocation.
@@ -58,6 +63,12 @@ class Modbus : public uart::UARTDevice, public Component {
   virtual bool tx_blocked();
 
   void set_flow_control_pin(GPIOPin *flow_control_pin) { this->flow_control_pin_ = flow_control_pin; }
+  void set_transmission_mode(ModbusTransmissionMode mode) { this->transmission_mode_ = mode; }
+  void set_ascii_start_of_frame(uint8_t rx, uint8_t tx) {
+    this->ascii_rx_start_ = rx;
+    this->ascii_tx_start_ = tx;
+  }
+  void set_ascii_rx_timeout(uint16_t timeout_ms) { this->ascii_rx_timeout_ms_ = timeout_ms; }
 #ifdef MODBUS_ON_REQUEST_COUNT
   /// Every request read (server, before a device answers) or sent (client, retries included); PDU valid in the call.
   template<typename F> void add_on_request_callback(F &&callback) {
@@ -82,6 +93,15 @@ class Modbus : public uart::UARTDevice, public Component {
   void clear_rx_buffer_(const LogString *reason, bool warn = false, size_t bytes_to_clear = 0);
   bool send_frame_(const ModbusFrame &frame);
   uint16_t find_frame_end_by_crc_(uint16_t min_length) const;
+  void parse_ascii_byte_(uint8_t byte);
+  void reset_ascii_rx_();
+  size_t encode_ascii_frame_(const ModbusFrame &frame, uint8_t *output) const;
+
+  enum class AsciiRxState : uint8_t {
+    ASCII_RX_STATE_START,
+    ASCII_RX_STATE_HEX,
+    ASCII_RX_STATE_LF,
+  };
 
   // All timestamps and durations below are micros()-based
   uint32_t last_modbus_byte_{0};
@@ -95,6 +115,14 @@ class Modbus : public uart::UARTDevice, public Component {
   bool exceeded_rx_full_threshold_{false};
 
   GPIOPin *flow_control_pin_{nullptr};
+
+  std::vector<uint8_t> ascii_rx_buffer_;
+  uint16_t ascii_rx_timeout_ms_{1000};
+  uint8_t ascii_rx_start_{':'};
+  uint8_t ascii_tx_start_{':'};
+  uint8_t ascii_high_nibble_{0xFF};
+  AsciiRxState ascii_rx_state_{AsciiRxState::ASCII_RX_STATE_START};
+  ModbusTransmissionMode transmission_mode_{ModbusTransmissionMode::TRANSMISSION_MODE_RTU};
 
   std::vector<uint8_t> rx_buffer_;
 #ifdef MODBUS_ON_REQUEST_COUNT

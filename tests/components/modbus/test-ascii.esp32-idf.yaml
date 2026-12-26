@@ -1,0 +1,9 @@
+packages:
+  uart: !include ../../test_build_components/common/uart/esp32-idf.yaml
+
+modbus:
+  id: modbus_ascii_hub
+  transmission_mode: ascii
+  ascii_rx_timeout: 1500ms
+  ascii_rx_start_of_frame: "!"
+  ascii_tx_start_of_frame: ":"

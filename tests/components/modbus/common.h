@@ -62,6 +62,8 @@ class InjectableUART : public RecordingUART {
   }
   size_t available() override { return this->rx_.size(); }
 
+  void inject_bytes(std::span<const uint8_t> bytes) { this->rx_.insert(this->rx_.end(), bytes.begin(), bytes.end()); }
+
   // Queues a complete wire frame: address + PDU + CRC16 (low byte first).
   void inject_frame(uint8_t address, std::span<const uint8_t> pdu) {
     size_t start = this->rx_.size();

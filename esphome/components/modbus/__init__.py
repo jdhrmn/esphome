@@ -57,6 +57,43 @@ CONF_EXPECT_BROADCAST_WRITE_RESPONSE = "expect_broadcast_write_response"
 CONF_MODBUS_ID = "modbus_id"
 CONF_SEND_WAIT_TIME = "send_wait_time"
 CONF_TURNAROUND_TIME = "turnaround_time"
+CONF_TRANSMISSION_MODE = "transmission_mode"
+CONF_ASCII_RX_TIMEOUT = "ascii_rx_timeout"
+CONF_ASCII_RX_START_OF_FRAME = "ascii_rx_start_of_frame"
+CONF_ASCII_TX_START_OF_FRAME = "ascii_tx_start_of_frame"
+
+ModbusTransmissionMode = modbus_ns.enum("ModbusTransmissionMode", is_class=True)
+MODBUS_TRANSMISSION_MODES = {
+    "rtu": ModbusTransmissionMode.TRANSMISSION_MODE_RTU,
+    "ascii": ModbusTransmissionMode.TRANSMISSION_MODE_ASCII,
+}
+
+
+def _ascii_start_of_frame(value: str) -> str:
+    value = cv.string_strict(value)
+    if (
+        len(value) != 1
+        or not 0x20 <= ord(value) <= 0x7E
+        or value in "0123456789abcdefABCDEF"
+    ):
+        raise cv.Invalid(
+            "Start-of-frame must be one printable ASCII character outside 0-9 and A-F"
+        )
+    return value
+
+
+_TRANSMISSION_SCHEMA = cv.Schema(
+    {
+        cv.Optional(CONF_TRANSMISSION_MODE, default="rtu"): cv.enum(
+            MODBUS_TRANSMISSION_MODES
+        ),
+        cv.Optional(CONF_ASCII_RX_START_OF_FRAME, default=":"): _ascii_start_of_frame,
+        cv.Optional(CONF_ASCII_TX_START_OF_FRAME, default=":"): _ascii_start_of_frame,
+        cv.Optional(CONF_ASCII_RX_TIMEOUT, default="1s"): cv.uint16_milliseconds(
+            min="1ms"
+        ),
+    }
+)
 
 MODBUS_ROLES = ["client", "server"]
 
@@ -364,6 +401,7 @@ CONFIG_SCHEMA = cv.typed_schema(
                 cv.Optional(CONF_TURNAROUND_TIME, default="600ms"): _HUB_TIME_PERIOD,
             }
         )
+        .extend(_TRANSMISSION_SCHEMA)
         .extend(cv.COMPONENT_SCHEMA)
         .extend(uart.UART_DEVICE_SCHEMA),
         "server": cv.Schema(
@@ -372,6 +410,7 @@ CONFIG_SCHEMA = cv.typed_schema(
                 cv.Optional(CONF_FLOW_CONTROL_PIN): pins.gpio_output_pin_schema,
             }
         )
+        .extend(_TRANSMISSION_SCHEMA)
         .extend(cv.COMPONENT_SCHEMA)
         .extend(uart.UART_DEVICE_SCHEMA),
     },
@@ -385,6 +424,15 @@ async def to_code(config: ConfigType) -> None:
     var = await uart.new_uart_component(config)
 
     await cg.add_pin(var.set_flow_control_pin, config.get(CONF_FLOW_CONTROL_PIN))
+    cg.add(var.set_transmission_mode(config[CONF_TRANSMISSION_MODE]))
+    if config[CONF_TRANSMISSION_MODE] == "ascii":
+        cg.add(var.set_ascii_rx_timeout(config[CONF_ASCII_RX_TIMEOUT]))
+        cg.add(
+            var.set_ascii_start_of_frame(
+                ord(config[CONF_ASCII_RX_START_OF_FRAME]),
+                ord(config[CONF_ASCII_TX_START_OF_FRAME]),
+            )
+        )
 
     if config[CONF_ROLE] == "client":
         cg.add(var.set_send_wait_time(config[CONF_SEND_WAIT_TIME]))
