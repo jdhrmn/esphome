@@ -22,6 +22,19 @@ static constexpr uint32_t MODBUS_MIN_FRAME_DELAY_US = 1750;
 // The interframe delay is 3.5 characters, counted here in half characters
 static constexpr size_t MODBUS_FRAME_DELAY_HALF_CHARS = 7;
 
+// UART timing helpers also work with ESPHome versions before UARTComponent::wire_time_us().
+static uint8_t modbus_bits_per_char(uart::UARTComponent *uart_component) {
+  return 1 + (uart_component->get_data_bits() != 0 ? uart_component->get_data_bits() : 8) +
+         (uart_component->get_parity() != uart::UART_CONFIG_PARITY_NONE ? 1 : 0) +
+         (uart_component->get_stop_bits() != 0 ? uart_component->get_stop_bits() : 1);
+}
+
+static uint32_t modbus_wire_time_us(uart::UARTComponent *uart_component, size_t chars) {
+  const uint32_t baud_rate = std::max<uint32_t>(uart_component->get_baud_rate(), 1);
+  return static_cast<uint32_t>(std::min<uint64_t>(
+      static_cast<uint64_t>(chars) * modbus_bits_per_char(uart_component) * 1000000 / baud_rate, UINT32_MAX));
+}
+
 static uint8_t modbus_lrc(const uint8_t *data, size_t length) {
   uint8_t sum = 0;
   for (size_t i = 0; i < length; i++)
@@ -119,7 +132,7 @@ void Modbus::setup() {
   // 3.5 characters on the wire (Standard modbus frame delay). RTU specifies 11 bits per character but
   // 8N1 is 10, so the UART's framing sets the length.
   this->frame_delay_us_ =
-      std::max(MODBUS_MIN_FRAME_DELAY_US, this->parent_->wire_time_us(MODBUS_FRAME_DELAY_HALF_CHARS) / 2 + 1);
+      std::max(MODBUS_MIN_FRAME_DELAY_US, modbus_wire_time_us(this->parent_, MODBUS_FRAME_DELAY_HALF_CHARS) / 2 + 1);
 
   // When rx_full_threshold is configured (non-zero), the UART has a hardware FIFO with a
   // meaningful threshold (e.g., ESP32 native UART), so we can calculate a precise delay.
@@ -127,12 +140,12 @@ void Modbus::setup() {
   static constexpr uint32_t DEFAULT_LONG_RX_BUFFER_DELAY_US = 50 * US_PER_MS;
   size_t rx_threshold = this->parent_->get_rx_full_threshold();
   this->long_rx_buffer_delay_us_ = rx_threshold != uart::UARTComponent::RX_FULL_THRESHOLD_UNSET
-                                       ? this->parent_->wire_time_us(rx_threshold) + 1
+                                       ? modbus_wire_time_us(this->parent_, rx_threshold) + 1
                                        : DEFAULT_LONG_RX_BUFFER_DELAY_US;
 
   // The idle-timeout interrupt fires rx_timeout characters after the last byte, so that much silence
   // has already passed by the time we read it: backdate so the gap measures silence on the wire.
-  this->rx_detect_latency_us_ = this->parent_->wire_time_us(this->parent_->get_rx_timeout());
+  this->rx_detect_latency_us_ = modbus_wire_time_us(this->parent_, this->parent_->get_rx_timeout());
 }
 
 void Modbus::loop() {
@@ -939,7 +952,7 @@ bool Modbus::send_frame_(const ModbusFrame &frame) {
     this->last_send_tx_offset_ = 0;
   } else {
     this->write_array(wire_data, wire_size);
-    this->last_send_tx_offset_ = this->parent_->wire_time_us(wire_size) + 1;
+    this->last_send_tx_offset_ = modbus_wire_time_us(this->parent_, wire_size) + 1;
   }
 
   uint32_t now = micros();
@@ -998,7 +1011,7 @@ void ModbusClientHub::dump_config() {
                 "  Bits Per Character: %" PRIu8 "\n"
                 "  Rx Detect Latency: %" PRIu32 " us",
                 this->send_wait_time_us_ / US_PER_MS, this->turnaround_delay_us_ / US_PER_MS, this->frame_delay_us_,
-                this->long_rx_buffer_delay_us_, this->parent_->bits_per_char(), this->rx_detect_latency_us_);
+                this->long_rx_buffer_delay_us_, modbus_bits_per_char(this->parent_), this->rx_detect_latency_us_);
   LOG_PIN("  Flow Control Pin: ", this->flow_control_pin_);
   ESP_LOGCONFIG(TAG, "  Transmission Mode: %s",
                 LOG_STR_ARG(this->transmission_mode_ == ModbusTransmissionMode::TRANSMISSION_MODE_ASCII ? LOG_STR("ASCII")
@@ -1011,7 +1024,7 @@ void ModbusServerHub::dump_config() {
                 "  Long Rx Buffer Delay: %" PRIu32 " us\n"
                 "  Bits Per Character: %" PRIu8 "\n"
                 "  Rx Detect Latency: %" PRIu32 " us",
-                this->frame_delay_us_, this->long_rx_buffer_delay_us_, this->parent_->bits_per_char(),
+                this->frame_delay_us_, this->long_rx_buffer_delay_us_, modbus_bits_per_char(this->parent_),
                 this->rx_detect_latency_us_);
   LOG_PIN("  Flow Control Pin: ", this->flow_control_pin_);
   ESP_LOGCONFIG(TAG, "  Transmission Mode: %s",

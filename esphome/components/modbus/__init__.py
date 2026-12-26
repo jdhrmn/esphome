@@ -82,6 +82,11 @@ def _ascii_start_of_frame(value: str) -> str:
     return value
 
 
+_ASCII_RX_TIMEOUT = cv.All(
+    cv.positive_time_period_milliseconds,
+    cv.Range(min=cv.TimePeriod(milliseconds=1), max=cv.TimePeriod(milliseconds=65535)),
+)
+
 _TRANSMISSION_SCHEMA = cv.Schema(
     {
         cv.Optional(CONF_TRANSMISSION_MODE, default="rtu"): cv.enum(
@@ -89,9 +94,7 @@ _TRANSMISSION_SCHEMA = cv.Schema(
         ),
         cv.Optional(CONF_ASCII_RX_START_OF_FRAME, default=":"): _ascii_start_of_frame,
         cv.Optional(CONF_ASCII_TX_START_OF_FRAME, default=":"): _ascii_start_of_frame,
-        cv.Optional(CONF_ASCII_RX_TIMEOUT, default="1s"): cv.uint16_milliseconds(
-            min="1ms"
-        ),
+        cv.Optional(CONF_ASCII_RX_TIMEOUT, default="1s"): _ASCII_RX_TIMEOUT,
     }
 )
 
@@ -143,7 +146,10 @@ def longest_client_wait_ms(full: ConfigType, skip_uart_ids: set[str]) -> int:
 
 
 # The client hub takes these times as 16-bit milliseconds; a Modbus timeout is far shorter anyway.
-_HUB_TIME_PERIOD = cv.uint16_milliseconds()
+_HUB_TIME_PERIOD = cv.All(
+    cv.positive_time_period_milliseconds,
+    cv.Range(max=cv.TimePeriod(milliseconds=65535)),
+)
 
 
 # The write (mutating) function codes, matching modbus::helpers::is_function_code_write(). 0x17
